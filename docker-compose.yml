@@ -1,0 +1,26 @@
+services:
+  museum-patrol:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: museum-patrol-fastapi:1.0.0
+    container_name: museum-patrol
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 数据库放在命名卷里，容器重建后记录仍在
+      MUSEUM_DB: /data/museum.db
+      MUSEUM_SEED: "1"
+    volumes:
+      - museum-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 6s
+      retries: 5
+
+volumes:
+  museum-data:
+    name: museum-patrol-data

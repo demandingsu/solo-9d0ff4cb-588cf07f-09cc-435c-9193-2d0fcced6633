@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# 本地 SQLite 数据库与临时实测产物（正式证据已复制到 docs/）
+*.db
+*.db-wal
+*.db-shm
+museum_patrol.db
+test-results/
+
+# 编辑器 / 系统
+.DS_Store
+*.log
