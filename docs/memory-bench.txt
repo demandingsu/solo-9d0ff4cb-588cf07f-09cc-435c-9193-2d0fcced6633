@@ -1,0 +1,26 @@
+[seed] /tmp/memory-bench-final2/short.db: door_events=2000 check_records=2000 pending=3 (halls=6 doors=4)
+[seed] /tmp/memory-bench-final2/long.db: door_events=200000 check_records=200000 pending=3 (halls=6 doors=4)
+==============================================================================
+短流水：每表 2000 行；长流水：每表 200000 行；pending=3；拓扑固定 6 厅 4 门
+==============================================================================
+
+-- 新实现 needs_snapshot（/api/foreman/needs 现状，无 trace：耗时/RSS）--
+
+-- 新实现 needs_snapshot 的 tracemalloc Python 分配峰值 --
+
+-- 旧实现 recompute（改动前 /needs 内部走的全量回放，RSS 对照）--
+
+-- 判定 / 响应子集对拍（长库）--
+{"db": "/tmp/memory-bench-final2/long.db", "needs_codes_parity": true, "count_parity": true, "pending_parity": true, "lean_codes": ["A", "B", "C", "D"], "full_codes": ["A", "B", "C", "D"]}
+
+==============================================================================
+汇总
+==============================================================================
+实现                          每表行数       耗时s     trace峰值MB     RSS峰值MB
+needs 短流水                   2000     0.025        0.0215        15.4
+needs 长流水                 200000     2.397        0.0215        17.4
+recompute 短流水(旧)            2000     0.139             -        22.8
+recompute 长流水(旧)          200000    14.556             -       695.7
+
+[结论] needs 的 tracemalloc 峰值：短 0.021 MB -> 长 0.021 MB（流水放大 100 倍）；无 trace 子进程 RSS 峰值：短 15.4 MB -> 长 17.4 MB；旧 recompute RSS：短 22.8 MB -> 长 695.7 MB。
+机器可读结果已写入：/tmp/memory-bench-final2/memory-bench-result.json

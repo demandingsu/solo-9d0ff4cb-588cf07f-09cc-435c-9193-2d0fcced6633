@@ -25,6 +25,10 @@ from .timeutil import iso_from_us, now_us
 DB_PATH = os.environ.get("MUSEUM_DB", "museum_patrol.db")
 
 SCHEMA_SQL = """
+-- WAL：领班长流水回放（读）与门岗 / 巡查员上报（写）可并发，
+-- 读事务持有开始时的快照，写提交不阻塞回放、也不被回放阻塞。
+PRAGMA journal_mode=WAL;
+
 CREATE TABLE IF NOT EXISTS app_meta (
     key   TEXT PRIMARY KEY,
     value INTEGER NOT NULL
@@ -97,6 +101,14 @@ CREATE INDEX IF NOT EXISTS idx_door_events_door_time
 CREATE INDEX IF NOT EXISTS idx_checks_hall_time
     ON check_records(hall_id, occurred_us, reg_seq);
 CREATE INDEX IF NOT EXISTS idx_backfills_status ON backfills(status);
+
+-- 领班 /api/foreman/needs 流式归并回放专用的有序覆盖索引：
+-- 游标按 (occurred_us, reg_seq) 顺序扫描且只取判定列，
+-- 无需排序、无需回表，Python 侧每路只保留一行。
+CREATE INDEX IF NOT EXISTS idx_door_events_replay_order
+    ON door_events(occurred_us, reg_seq, door_id, action);
+CREATE INDEX IF NOT EXISTS idx_checks_replay_order
+    ON check_records(occurred_us, reg_seq, hall_id);
 """
 
 #: 演示用初始拓扑：一条 4 厅链 + 一个 2 厅连通块，共 6 厅 4 门。
@@ -119,12 +131,20 @@ SEED_DOORS = [
 
 
 def connect(db_path: Optional[str] = None) -> sqlite3.Connection:
-    """打开一个 SQLite 连接（Row 工厂、外键开启、忙等待）。"""
+    """打开一个 SQLite 连接（Row 工厂、外键开启、忙等待）。
+
+    ``check_same_thread=False``：FastAPI 对同步生成器依赖 ``get_db``
+    的 ``__enter__``（建连）与同步端点（使用连接）可能分别调度到
+    anyio 线程池的不同工作线程，连接还会在另一个线程里关闭；
+    每个请求独占自己的连接、不存在同一连接被多线程并发使用，因此
+    允许跨线程交接是安全的。配合 WAL 与 ``busy_timeout``，长流水
+    回放（读）期间门岗 / 巡查员的上报（写）可并发完成。
+    """
     path = db_path or DB_PATH
     # 内存库 / 相对路径 / 绝对路径都支持；确保父目录存在。
     if path != ":memory:":
         Path(path).resolve().parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path, timeout=30.0)
+    conn = sqlite3.connect(path, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 30000")
@@ -182,7 +202,18 @@ def init_db(db_path: Optional[str] = None, seed: bool = True) -> None:
 
 
 def reset_all(conn: sqlite3.Connection, seed: bool = True) -> None:
-    """清空全部业务数据并重建表（演示 / 反复实测用）。"""
+    """清空全部业务数据并重建表（演示 / 反复实测用）。
+
+    ``door_events`` 与 ``backfills`` 之间存在循环外键
+    （``door_events.backfill_id`` -> ``backfills.id`` 与
+    ``backfills.applied_event_id`` -> ``door_events.id``）。在
+    ``PRAGMA foreign_keys=ON`` 下，``DROP TABLE`` 会隐式删除行并做
+    外键校验，先删任一侧都会因另一侧仍引用而报
+    ``FOREIGN KEY constraint failed``。重置是显式的全量销毁，因此在
+    该连接上临时关闭外键校验后再 DROP / 重建；``foreign_keys`` 是
+    连接级开关，而重置所用请求连接在响应后即关闭，不影响其他连接。
+    """
+    conn.execute("PRAGMA foreign_keys = OFF")
     conn.executescript(
         """
         DROP TABLE IF EXISTS door_events;

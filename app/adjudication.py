@@ -31,31 +31,21 @@ from typing import Any
 from .timeutil import iso_from_us, now_iso
 
 
-def recompute(conn) -> dict[str, Any]:
-    """基于当前 SQLite 连接中的全部已提交记录计算领班快照。
+def load_topology(conn) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[int, dict[str, Any]],
+    dict[int, dict[str, Any]],
+    dict[int, list[dict[str, Any]]],
+    dict[int, set[int]],
+]:
+    """加载展厅 / 门小集合，并构建门—厅拓扑与静态连通分量。
 
-    该函数只读，不写库；HTTP 查询与补登后的重判都调用它。
+    展厅数、门数在题目场景中是固定的小量，因此这部分数据常驻内存
+    （O(展厅+门)），与开关门 / 查空流水条数无关。
     """
     halls = [dict(r) for r in conn.execute("SELECT * FROM halls ORDER BY id")]
     doors = [dict(r) for r in conn.execute("SELECT * FROM doors ORDER BY id")]
-    door_events = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM door_events ORDER BY occurred_us, reg_seq, id"
-        )
-    ]
-    check_records = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM check_records ORDER BY occurred_us, reg_seq, id"
-        )
-    ]
-    pending_backfills = [
-        dict(r)
-        for r in conn.execute(
-            "SELECT * FROM backfills WHERE status = 'pending' ORDER BY id"
-        )
-    ]
 
     hall_by_id: dict[int, dict] = {h["id"]: h for h in halls}
     door_by_id: dict[int, dict] = {d["id"]: d for d in doors}
@@ -85,6 +75,47 @@ def recompute(conn) -> dict[str, Any]:
             stack.extend(adjacency[cur] - component)
         for hid in component:
             component_of[hid] = component
+
+    return halls, doors, hall_by_id, door_by_id, doors_by_hall, component_of
+
+
+def recompute(conn) -> dict[str, Any]:
+    """基于当前 SQLite 连接中的全部已提交记录计算领班快照。
+
+    该函数只读，不写库；HTTP 查询与补登后的重判都调用它。
+
+    注意：本函数面向 ``/api/foreman/halls`` 完整快照与各写接口的
+    判定回显，响应本身包含全部流水明细，因此会把全部记录物化为
+    dict 列表（内存随流水条数增长）。领班极简接口
+    ``/api/foreman/needs`` 改用 :func:`needs_snapshot` 的流式归并
+    回放，峰值 Python 内存不随流水条数增长。
+    """
+    (
+        halls,
+        doors,
+        hall_by_id,
+        door_by_id,
+        doors_by_hall,
+        component_of,
+    ) = load_topology(conn)
+    door_events = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM door_events ORDER BY occurred_us, reg_seq, id"
+        )
+    ]
+    check_records = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM check_records ORDER BY occurred_us, reg_seq, id"
+        )
+    ]
+    pending_backfills = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM backfills WHERE status = 'pending' ORDER BY id"
+        )
+    ]
 
     # ---- 回放状态 ----
     needs: dict[int, bool] = {h["id"]: True for h in halls}
@@ -301,3 +332,159 @@ def recompute(conn) -> dict[str, Any]:
             "pending_backfills": len(pending_views),
         },
     }
+
+
+def needs_snapshot(
+    conn, *, target_check_id: int | None = None
+) -> dict[str, Any]:
+    """``GET /api/foreman/needs`` 的有界内存实现（规则同 :func:`recompute`）。
+
+    与 :func:`recompute` 使用**完全相同的判定规则**（实际时刻
+    ``(occurred_us, reg_seq)`` 排序、同刻按登记顺序、门全关查空才
+    生效、开门按静态连通分量整区标记且关门不撤销、补登/迟报按实际
+    时刻进入同一时间线），但只为极简响应计算必需的状态：
+
+    * 展厅、门、pending 补登单是题目约定的固定小集合，全部常驻；
+    * 开关门 / 查空两条流水各走一个按回放键有序的**覆盖索引游标**，
+      Python 侧只保留两条“当前行”做二路归并，不构造统一 timeline、
+      不把记录转成 dict 列表、不保存每条查空的判定明细与依据链；
+    * 因此在展厅 / 门 / pending 补登数量不变时，本次查询的 Python
+      峰值内存（tracemalloc 口径）不随两条流水的条数增长。
+
+    一致性：整个函数的读取位于同一个 ``BEGIN`` 快照事务中，待巡
+    清单与 pending 补登列表来自**开始取数时同一份已提交数据**。
+    回放期间其他连接（门岗 / 巡查员上报）在 WAL 下可并行提交而不
+    被阻塞；它们写入的记录对本快照不可见，自然留到下一次查询。
+
+    返回字段与旧版 ``foreman_needs``（基于 ``recompute`` 取子集）
+    逐字段一致，见 ``tests/test_needs_streaming.py`` 的对拍测试。
+
+    ``target_check_id`` 仅供 ``POST /api/checks`` 即时回显：回放走到
+    该查空的逻辑位置时，记录与 ``recompute`` 逐字一致的
+    ``(effective, reason)``，并以私有键 ``_target_check_verdict``
+    随载荷返回（路由弹出后组装响应）；``/api/foreman/needs`` 不传
+    该参数，响应仍是固定 4 个字段。
+    """
+    # 若调用方已开启事务则复用（直接调用场景）；HTTP 每请求一个新
+    # 连接，这里自行开启并在结束时提交 / 回滚。
+    owns_transaction = not conn.in_transaction
+    if owns_transaction:
+        conn.execute("BEGIN")
+    target_verdict: tuple[bool, str | None] | None = None
+    try:
+        (
+            halls,
+            doors,
+            _hall_by_id,
+            door_by_id,
+            doors_by_hall,
+            component_of,
+        ) = load_topology(conn)
+
+        # pending 补登数量按题意保持不变（小集合），一次性取出并只
+        # 组装响应需要的 8 个字段（与 recompute 的 pending_views 同形）。
+        pending_rows = conn.execute(
+            "SELECT * FROM backfills WHERE status = 'pending' ORDER BY id"
+        ).fetchall()
+
+        # ---- 回放状态（只保留判定 needs 所需的最小状态）----
+        needs: dict[int, bool] = {h["id"]: True for h in halls}
+        door_is_open: dict[int, bool] = {d["id"]: False for d in doors}
+
+        # 两条流水分别按回放键有序；对应覆盖索引见 db.SCHEMA_SQL。
+        # 只取判定需要的列，行对象在归并推进后即刻可回收。
+        door_cursor = conn.execute(
+            "SELECT occurred_us, reg_seq, door_id, action "
+            "FROM door_events ORDER BY occurred_us, reg_seq"
+        )
+        check_cursor = conn.execute(
+            "SELECT occurred_us, reg_seq, id, hall_id "
+            "FROM check_records ORDER BY occurred_us, reg_seq"
+        )
+        door_row = door_cursor.fetchone()
+        check_row = check_cursor.fetchone()
+        try:
+            while door_row is not None or check_row is not None:
+                # 二路归并：比较键与 recompute 的 timeline.sort 键一致。
+                # reg_seq 是两张表共用的全局唯一登记序号，故
+                # (occurred_us, reg_seq) 在整条时间线上无并列。
+                take_door = check_row is None or (
+                    door_row is not None
+                    and (door_row[0], door_row[1]) <= (check_row[0], check_row[1])
+                )
+                if take_door:
+                    _us, _reg_seq, door_id, action = door_row
+                    door = door_by_id[door_id]
+                    if action == "open":
+                        door_is_open[door_id] = True
+                        component = component_of.get(
+                            door["hall_a_id"], {door["hall_a_id"]}
+                        )
+                        # 分量内任一厅仍待巡 -> 整个静态连通分量置待巡
+                        # （粘性标记；与 recompute 中 pending_in_comp 非空
+                        # 后逐厅 needs=True 的效果完全相同）。
+                        if any(needs[hid] for hid in component):
+                            for hid in component:
+                                needs[hid] = True
+                    else:  # close：只改门状态，不撤销复查标记
+                        door_is_open[door_id] = False
+                    door_row = door_cursor.fetchone()
+                else:
+                    _us, _reg_seq, check_id, hall_id = check_row
+                    # 回放至该查空位置时，该厅全部关联门均关闭才生效销项。
+                    open_incident = [
+                        d for d in doors_by_hall[hall_id] if door_is_open[d["id"]]
+                    ]
+                    if not open_incident:
+                        effective, reason = True, None
+                        needs[hall_id] = False
+                    else:
+                        # 与 recompute 中不生效分支的原因文案逐字一致
+                        # （关联门顺序同为 doors 表登记顺序）。
+                        open_codes = [d["code"] for d in open_incident]
+                        effective = False
+                        reason = (
+                            f"查空时刻该厅仍有门处于开启状态：{', '.join(open_codes)}；"
+                            f"按“只有厅门全关时查空才生效”，本条查空不生效。"
+                        )
+                    if target_check_id is not None and check_id == target_check_id:
+                        target_verdict = (effective, reason)
+                    check_row = check_cursor.fetchone()
+        finally:
+            door_cursor.close()
+            check_cursor.close()
+
+        # 与 recompute 的 needs_codes 同序：halls 按 id 升序遍历。
+        needs_codes = [h["code"] for h in halls if needs[h["id"]]]
+
+        pending_views = [
+            {
+                "id": b["id"],
+                "door_id": b["door_id"],
+                "door_code": door_by_id[b["door_id"]]["code"],
+                "action": b["action"],
+                "occurred_at": b["occurred_at"],
+                "status": b["status"],
+                "actor": b["actor"],
+                "note": b["note"],
+            }
+            for b in pending_rows
+        ]
+
+        if owns_transaction:
+            conn.execute("COMMIT")
+    except BaseException:
+        if owns_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+    payload = {
+        "generated_at": now_iso(),
+        "needs_patrol_codes": needs_codes,
+        "needs_patrol_count": len(needs_codes),
+        "pending_backfills": pending_views,
+    }
+    if target_check_id is not None:
+        # 正常情况下目标查空一定在流水里被回放；找不到则给出保守结论。
+        payload["_target_check_verdict"] = target_verdict or (False, "未判定")
+    return payload

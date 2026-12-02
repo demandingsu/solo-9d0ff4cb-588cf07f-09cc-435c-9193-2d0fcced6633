@@ -20,7 +20,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
 from . import __version__, service
-from .adjudication import recompute
+from .adjudication import needs_snapshot, recompute
 from .db import DB_PATH, connect, init_db
 from .schemas import (
     BackfillCreate,
@@ -209,11 +209,11 @@ def create_app(db_path: str | None = None, seed: bool = True) -> FastAPI:
         event = service.register_door_event(
             conn, body.door_code, body.action, body.occurred_at, body.actor, body.note
         )
-        snapshot = recompute(conn)
+        needs = needs_snapshot(conn)
         return {
             "door_event": event,
             "message": "开关门记录已登记并生效；领班快照已按最新时间线重判。",
-            "needs_patrol_codes": snapshot["needs_patrol_codes"],
+            "needs_patrol_codes": needs["needs_patrol_codes"],
         }
 
     @app.get("/api/door-events", tags=[TAGS_DOOR], summary="开关门记录（按实际时刻+登记序）")
@@ -228,17 +228,19 @@ def create_app(db_path: str | None = None, seed: bool = True) -> FastAPI:
         check = service.register_check(
             conn, body.hall_code, body.occurred_at, body.inspector, body.note
         )
-        verdict = recompute(conn)
-        item = next(c for c in verdict["checks"] if c["id"] == check["id"])
+        # 复用流式回放：一次归并同时得到当前待巡列表与本条查空的
+        # 生效结论 / 原因（与全量 recompute 同规则、同文案）。
+        result = needs_snapshot(conn, target_check_id=check["id"])
+        effective, reason = result.pop("_target_check_verdict")
         return {
             "check": check,
-            "effective": item["effective"],
-            "reason": item["reason"],
+            "effective": effective,
+            "reason": reason,
             "message": (
                 "查空已收单；该记录在判定时间线上"
-                + ("生效（厅门全关）。" if item["effective"] else "暂不生效（当时有门开启），记录保留并参与后续重判。")
+                + ("生效（厅门全关）。" if effective else "暂不生效（当时有门开启），记录保留并参与后续重判。")
             ),
-            "needs_patrol_codes": verdict["needs_patrol_codes"],
+            "needs_patrol_codes": result["needs_patrol_codes"],
         }
 
     @app.get("/api/checks", tags=[TAGS_CHECK],
@@ -291,11 +293,11 @@ def create_app(db_path: str | None = None, seed: bool = True) -> FastAPI:
         except service.ApiError:
             # 失败时补登单已被标记 rejected；把驳回信息一并返回。
             raise
-        snapshot = recompute(conn)
+        needs = needs_snapshot(conn)
         return {
             **result,
             "message": "补登成功并已重判。",
-            "needs_patrol_codes": snapshot["needs_patrol_codes"],
+            "needs_patrol_codes": needs["needs_patrol_codes"],
         }
 
     # ------------------------------------------------------------ 领班查询
@@ -303,13 +305,9 @@ def create_app(db_path: str | None = None, seed: bool = True) -> FastAPI:
     @app.get("/api/foreman/needs", tags=[TAGS_FOREMAN],
              summary="领班极简接口：当前还得再巡的展厅编码列表")
     def foreman_needs(conn: sqlite3.Connection = Depends(get_db)) -> dict[str, Any]:
-        snap = recompute(conn)
-        return {
-            "generated_at": snap["generated_at"],
-            "needs_patrol_codes": snap["needs_patrol_codes"],
-            "needs_patrol_count": snap["needs_patrol_count"],
-            "pending_backfills": snap["pending_backfills"],
-        }
+        # 有界内存流式回放：只计算待巡编码与 pending 补登视图，
+        # 不装载历史流水 / 判定明细；响应字段与旧版完全一致。
+        return needs_snapshot(conn)
 
     @app.get("/api/foreman/halls", tags=[TAGS_FOREMAN],
              summary="领班完整快照：每个厅的待巡状态、依据、门状态、查空判定与触发记录")

@@ -130,7 +130,7 @@ curl -s -i -X POST $BASE/api/door-events/backfill -H 'Content-Type: application/
 | POST | `/api/backfills/{id}/apply` | 校验并生效补登；失败驳回（409），原判定不变 |
 | POST | `/api/backfills/{id}/cancel` | 取消 pending 补登单 |
 | POST | `/api/door-events/backfill` | 一步式补登（申请+生效；失败 409 且不写门记录） |
-| GET | `/api/foreman/needs` | **领班极简接口：还得再巡的展厅编码** |
+| GET | `/api/foreman/needs` | **领班极简接口：还得再巡的展厅编码**（流式归并回放，峰值内存不随流水条数增长；响应格式不变） |
 | GET | `/api/foreman/halls` | 领班完整快照（每厅状态/依据、门状态、查空判定、触发链、pending 补登） |
 | POST | `/api/admin/reset` | 演示重置（需 `{"confirm": true}`） |
 
@@ -167,18 +167,74 @@ curl -s -i -X POST $BASE/api/door-events/backfill -H 'Content-Type: application/
 > 只需调整 `app/adjudication.py` 中开门分支的分量计算（约 10 行），
 > 测试 `test_static_component_propagates_transitively` 锁定了当前口径。
 
-## 6. 测试与实测
+## 6. 测试、内存对照与实测
 
 ```bash
-# 单元/接口测试（12 个用例，FastAPI TestClient + 临时 SQLite）
+# 单元/接口测试（23 个用例，FastAPI TestClient + 临时 SQLite）
 pip install pytest httpx
 python -m pytest tests/ -v
-# 最近一次结果：12 passed，见 docs/pytest-transcript.txt
+# 最近一次结果：23 passed，见 docs/pytest-transcript.txt
 
 # 对运行中的服务做 48 项端到端断言
 python3 scripts/e2e_demo.py --base-url http://localhost:8000
 # 最近一次结果：通过 48 / 失败 0，见 docs/e2e-transcript.txt
 ```
+
+### 6.1 `/api/foreman/needs` 的内存对照（短流水 vs 长流水）
+
+领班极简接口已改为**流式二路归并回放**（`app/adjudication.py` 的
+`needs_snapshot`）：展厅 / 门 / pending 补登为固定小集合常驻；
+开关门与查空两条流水各走 `(occurred_us, reg_seq)` 覆盖索引游标，
+Python 侧只保留两行当前记录归并，不装载历史记录、判定明细与依据链。
+待巡清单与 pending 列表在同一个 `BEGIN` 快照事务中生成；数据库启用
+WAL，回放期间门岗 / 巡查员的上报可并发提交，新入账记录对本次查询
+不可见、留到下次查询。
+
+```bash
+# 一键播种短/长库并对照（标准库 + app 包，无需 fastapi）
+python3 scripts/memory_bench.py all
+# 或分步：seed / measure / parity，见脚本 --help
+```
+
+最近一次实测（本机 Python 3.11 + 锁定依赖；拓扑固定 6 厅 4 门、
+3 张 pending 补登；短库每表 2 千行、长库每表 20 万行，流水放大 100 倍）：
+
+| 实现 / 场景 | 每表行数 | 耗时 | tracemalloc Python 峰值 | 子进程 RSS 峰值 |
+| --- | ---: | ---: | ---: | ---: |
+| 新 `needs_snapshot` · 短流水 | 2,000 | 0.025 s | **0.021 MB** | 15.4 MB |
+| 新 `needs_snapshot` · 长流水 | 200,000 | 2.40 s | **0.021 MB** | 17.4 MB |
+| 旧 `recompute`（改动前 /needs 全量回放）· 短 | 2,000 | 0.139 s | — | 22.8 MB |
+| 旧 `recompute` · 长 | 200,000 | 14.6 s | — | **695.7 MB** |
+
+即：展厅 / 门 / pending 数量不变时，`/api/foreman/needs` 的 Python
+峰值内存不随两条流水条数增长；同一长库上 `needs_snapshot` 与
+`recompute` 的待巡编码列表、计数、pending 列表逐字段一致
+（`memory_bench.py parity` 与 `tests/test_needs_streaming.py` 的
+5 组随机时间线对拍锁定）。完整原始输出见
+[`docs/memory-bench.txt`](docs/memory-bench.txt)。
+
+### 6.2 回放期间并发上报自测
+
+```bash
+# 先用长流水库启动服务（或直接用 memory_bench seed 的库）
+python3 scripts/memory_bench.py seed --db /tmp/conc.db --rows 100000
+MUSEUM_DB=/tmp/conc.db uvicorn app.main:app --host 127.0.0.1 --port 8012
+# 另一个终端：
+python3 scripts/replay_concurrency_check.py --base-url http://127.0.0.1:8012
+```
+
+脚本（纯标准库）在持续 `GET /api/foreman/needs` 的同时多线程上报
+开关门与查空，断言所有上报 201、needs 响应格式不变；并用多组
+“先查空销项、在途查询期间开门”的探针验证快照隔离——在途查询返回
+旧判定（该厅不出现），下一次查询反映整区重巡。最终代码的温和并发
+实测（每表 4 万行、2 读 2 写、6 组探针）见
+[`docs/replay-concurrency.txt`](docs/replay-concurrency.txt)（6/6
+捕获在途旧快照、零失败、服务 RSS 约 60 MB）；10 万行/表长流水的
+6/6 探针补充记录见
+[`docs/replay-concurrency-long-100k.txt`](docs/replay-concurrency-long-100k.txt)。
+本轮在自测中还修复了高并发下 FastAPI 同步依赖跨线程使用 SQLite 的
+500 问题（`connect(check_same_thread=False)`）与已填充库重置的循环
+外键 500 问题，详见 [`DELIVERY.md`](DELIVERY.md)。
 
 交付说明（实现细节、实测过程与未完成项）见 [`DELIVERY.md`](DELIVERY.md)。
 
@@ -187,18 +243,21 @@ python3 scripts/e2e_demo.py --base-url http://localhost:8000
 ```
 app/
   main.py          FastAPI 应用、路由、中文看板、异常处理
-  schemas.py      请求模型（含 /docs 字段说明）
-  db.py           SQLite schema、连接、全局登记序号、演示拓扑播种、重置
-  adjudication.py 事件回放 / 全量重判核心（纯只读计算）
-  service.py      用例层：登记、补登状态机与时间线校验
-  timeutil.py     实际时刻解析与排序键
+  schemas.py       请求模型（含 /docs 字段说明）
+  db.py            SQLite schema、连接（WAL / 跨线程交接）、全局登记序号、演示拓扑播种、重置
+  adjudication.py  事件回放 / 全量重判 recompute（完整快照）；needs_snapshot 流式有界内存版（/api/foreman/needs）
+  service.py       用例层：登记、补登状态机与时间线校验
+  timeutil.py      实际时刻解析与排序键
 scripts/
-  e2e_demo.py     标准库端到端实测脚本（48 项断言）
+  e2e_demo.py                   标准库端到端实测脚本（48 项断言）
+  memory_bench.py                /api/foreman/needs 短/长流水内存对照与判定对拍
+  replay_concurrency_check.py    长流水回放期间并发上报 + 快照隔离探针（标准库）
 tests/
-  test_adjudication.py  12 个规则/接口测试
+  test_adjudication.py        12 个规则/接口测试
+  test_needs_streaming.py     11 个流式内存 / 随机对拍 / 并发 / 重置回归测试
   conftest.py
 Dockerfile        python:3.12-slim + uvicorn，含 HEALTHCHECK
 docker-compose.yml  服务 + 命名卷 + 端口 + 健康检查
 requirements.txt  固定版本依赖
-docs/             实测记录（pytest / e2e 原始输出）
+docs/             实测记录（pytest / e2e / 内存对照 / 并发自测原始输出）
 ```
